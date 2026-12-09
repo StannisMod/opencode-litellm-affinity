@@ -69,16 +69,21 @@ After changing plugin config, restart the service: `opencode service restart`.
 | Option | Default | Description |
 | --- | --- | --- |
 | `providerID` | all providers | Scope the plugin to one provider's requests, e.g. `"litellm"`. Recommended, so the header is not sent to unrelated providers. |
-| `log` | `false` | Log the deployment that served each request to the OpenCode server log. LiteLLM reports it in the `x-litellm-model-id` response header. |
+| `log` | `false` | Append one line per served request to the plugin's log file. LiteLLM reports the winning deployment in the `x-litellm-model-id` response header. |
+| `logFile` | `~/.local/state/opencode/litellm-affinity.log` | Absolute path of the file `log` appends to. |
 
 ## Verifying it works
 
-Enable `log: true` and run a session that spawns several subagents in parallel. You should
-see different `deployment=` values for different sessions:
+Enable `log: true` and run a session that spawns several subagents in parallel. Every served
+request appends a line to the plugin's log file — `~/.local/state/opencode/litellm-affinity.log`
+(`%USERPROFILE%\.local\state\opencode\litellm-affinity.log` on Windows) unless `logFile`
+overrides it. The file exists because the OpenCode service is a detached process: console
+output from a plugin is discarded there. You should see different `deployment=` values for
+different sessions:
 
 ```
-[litellm-affinity] kind=primary session=ses_8f2c… deployment=replica-3
-[litellm-affinity] kind=primary session=ses_b71a… deployment=replica-1
+2026-12-09T05:29:41.002Z kind=primary session=ses_8f2c… deployment=replica-3
+2026-12-09T05:29:41.318Z kind=primary session=ses_b71a… deployment=replica-1
 ```
 
 If every line still shows the same deployment, your router is not pinning by session id —

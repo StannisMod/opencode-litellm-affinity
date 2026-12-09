@@ -1,4 +1,6 @@
 import { Plugin } from "@opencode/plugin"
+import { appendFile, mkdir } from "node:fs/promises"
+import { dirname, join } from "node:path"
 
 /** Plugin options, as passed in the `plugins` entry's `options` object. */
 export interface Options {
@@ -8,22 +10,32 @@ export interface Options {
    */
   readonly providerID?: string
   /**
-   * Log the deployment that served each request to the OpenCode server log.
-   * LiteLLM reports the winning deployment in the `x-litellm-model-id`
-   * response header. Default: `false`.
+   * Log the deployment that served each request. LiteLLM reports the winning
+   * deployment in the `x-litellm-model-id` response header; every served
+   * request appends one line to the log file. Default: `false`.
    */
   readonly log?: boolean
+  /**
+   * Absolute path of the file `log` appends to. Default:
+   * `~/.local/state/opencode/litellm-affinity.log`.
+   */
+  readonly logFile?: string
 }
 
 const parseOptions = (input: unknown): Options => {
   if (typeof input !== "object" || input === null) return {}
   const record = input as Record<string, unknown>
   const providerID = typeof record.providerID === "string" ? record.providerID.trim() : ""
+  const logFile = typeof record.logFile === "string" ? record.logFile.trim() : ""
   return {
     providerID: providerID.length > 0 ? providerID : undefined,
     log: record.log === true,
+    logFile: logFile.length > 0 ? logFile : undefined,
   }
 }
+
+const defaultLogFile = () =>
+  join(process.env.HOME ?? process.env.USERPROFILE ?? ".", ".local", "state", "opencode", "litellm-affinity.log")
 
 export default Plugin.define({
   id: "litellm-affinity",
@@ -57,12 +69,19 @@ export default Plugin.define({
     )
 
     if (config.log) {
+      // The OpenCode service is a detached process, so console output from a
+      // plugin goes nowhere a user can read. Diagnostics append to a file
+      // instead: one line per served request.
+      const logFile = config.logFile ?? defaultLogFile()
+      await mkdir(dirname(logFile), { recursive: true }).catch(() => undefined)
+      const append = (line: string) =>
+        appendFile(logFile, `${new Date().toISOString()} ${line}\n`, "utf8").catch(() => undefined)
       await ctx.session.hook(
         "http.response",
         (event) => {
           const deployment = event.response.headers.get("x-litellm-model-id")
           if (deployment !== null) {
-            console.log(`[litellm-affinity] kind=${event.kind} session=${event.sessionID} deployment=${deployment}`)
+            void append(`kind=${event.kind} session=${event.sessionID} deployment=${deployment}`)
           }
         },
         scope,
