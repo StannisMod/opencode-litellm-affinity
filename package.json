@@ -1,6 +1,6 @@
 {
   "name": "opencode-litellm-affinity",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "OpenCode V2 plugin: sends each session's own id as x-litellm-session-id so LiteLLM session affinity pins per session instead of per session tree",
   "type": "module",
   "license": "MIT",

@@ -1,38 +1,48 @@
 # opencode-litellm-affinity
 
-An [OpenCode](https://opencode.ai) V2 plugin that makes [LiteLLM](https://github.com/BerriAI/litellm)
-session affinity pin **per session** instead of per session tree, so parallel subagents spread
-across your inference-server replicas instead of piling onto one.
+An [OpenCode](https://opencode.ai) V2 plugin that sends each session's own id as the explicit
+`x-litellm-session-id` header, and logs which LiteLLM deployment served every request.
 
-## The problem
+## How LiteLLM picks a session id
 
-OpenCode sends every model request of a session tree — subagents are child sessions of the
-parent — with a set of affinity headers that all carry the **parent's** session id:
+The LiteLLM proxy extracts one session id per request — the "chain id" — from headers, in this
+priority order:
 
-| Header | Value on a subagent request |
+1. `x-litellm-trace-id` (explicit)
+2. `x-litellm-session-id` (explicit)
+3. any `x-<vendor>-session-id` header whose value looks like a session id (≥ 8 chars of
+   `[a-zA-Z0-9_-]`) — first match in header order
+4. Codex's unprefixed `session-id` / `thread-id` (Codex clients only)
+5. a vendor-less `x-session-id`
+
+When the router's session-id deployment affinity is enabled, that id is pinned to one
+deployment: every request carrying the same id goes to the same replica.
+
+## What OpenCode sends
+
+On every model request OpenCode (≥ 2.4.x) sends:
+
+| Header | Value |
 | --- | --- |
-| `x-opencode-session-id` | the subagent's own session id |
-| `x-opencode-parent-session-id`, `x-parent-session-id` | the parent's session id |
-| `X-Session-Id`, `x-session-affinity`, `x-opencode-session` | the parent's session id |
+| `x-opencode-session-id` | the session's own id — first in the header set |
+| `x-opencode-parent-session-id`, `x-parent-session-id` | the parent's id (subagent requests) |
+| `x-session-affinity`, `X-Session-Id`, `x-opencode-session` | the session tree's shared affinity key |
 
-That is deliberate: children share the parent's prompt-cache line. But LiteLLM's
-[`session_affinity`](https://docs.litellm.ai/docs/routing) pre-call check reads a session id
-from request headers — any `x-<vendor>-session-id` header and the bare `x-session-id` match —
-so with those headers the whole tree resolves to one session id, and every request of the
-parent *and all of its subagents* pins to the same deployment.
+Because `x-opencode-session-id` (own id) is sent first, it wins the vendor scan at step 3:
+subagent sessions are already pinned per session on current OpenCode, without this plugin.
 
 ## What this plugin does
 
-On every model request it sets the explicit LiteLLM header:
+It sets the explicit header on every model request:
 
 ```
 x-litellm-session-id: <the requesting session's own id>
 ```
 
-LiteLLM gives `x-litellm-session-id` the highest priority, above every `x-<vendor>-session-id`
-header, so the affinity pin becomes per session: each subagent is its own pinning group and is
-routed independently, while each conversation still stays on one deployment (which keeps
-per-replica prefix caches effective).
+That is priority 2 — above the vendor scan — so the affinity key is the session's own id no
+matter which other session headers are present or in what order. This keeps per-session pinning
+explicit and order-independent if OpenCode's header set or ordering ever changes, and fixes
+clients where a parent-valued session header would otherwise win the extraction.
 
 ## Install
 
@@ -42,12 +52,6 @@ From GitHub, pinned to the installed commit:
 opencode plugin add github:StannisMod/opencode-litellm-affinity
 ```
 
-Or clone it into your project's auto-discovered plugins directory:
-
-```sh
-git clone https://github.com/StannisMod/opencode-litellm-affinity .opencode/plugins/opencode-litellm-affinity
-```
-
 Or reference a local copy explicitly, with options:
 
 ```jsonc title="opencode.jsonc"
@@ -55,7 +59,7 @@ Or reference a local copy explicitly, with options:
   "$schema": "https://opencode.ai/config.json",
   "plugins": [
     {
-      "package": "./.opencode/plugins/opencode-litellm-affinity",
+      "package": "github:StannisMod/opencode-litellm-affinity",
       "options": { "providerID": "litellm", "log": true }
     }
   ]
@@ -72,41 +76,46 @@ After changing plugin config, restart the service: `opencode service restart`.
 | `log` | `false` | Append one line per served request to the plugin's log file. LiteLLM reports the winning deployment in the `x-litellm-model-id` response header. |
 | `logFile` | `~/.local/state/opencode/litellm-affinity.log` | Absolute path of the file `log` appends to. |
 
-## Verifying it works
+## Verifying what the router does
 
 Enable `log: true` and run a session that spawns several subagents in parallel. Every served
 request appends a line to the plugin's log file — `~/.local/state/opencode/litellm-affinity.log`
 (`%USERPROFILE%\.local\state\opencode\litellm-affinity.log` on Windows) unless `logFile`
 overrides it. The file exists because the OpenCode service is a detached process: console
-output from a plugin is discarded there. You should see different `deployment=` values for
-different sessions:
+output from a plugin is discarded there.
 
 ```
-2026-12-09T05:29:41.002Z kind=primary session=ses_8f2c… deployment=replica-3
-2026-12-09T05:29:41.318Z kind=primary session=ses_b71a… deployment=replica-1
+2026-12-09T05:46:41.539Z kind=primary session=ses_da6a… deployment=30dcd945-…
+2026-12-09T05:46:41.924Z kind=primary session=ses_da6a… deployment=30dcd945-…
+2026-12-09T05:46:43.575Z kind=primary session=ses_da8e… deployment=f552bf6d-…
 ```
 
-If every line still shows the same deployment, your router is not pinning by session id —
-see the next section.
+Read it as: which deployment served which session. A session that keeps one `deployment=` value
+is pinned; sessions that share a value are co-located.
 
-## Limitations
+## What no client-side header can fix
 
-The header only affects pinning **by session id** (`optional_pre_call_checks` containing
-`session_affinity`). If your LiteLLM pins by something else, this plugin cannot change that:
+Parallel subagents can still land on the same replica — and stay there — for reasons the client
+cannot influence:
 
-- `deployment_affinity` pins by the caller's API key: one virtual key = one deployment,
-  regardless of session ids.
-- `prompt_caching` pins by the hash of the prompt prefix (system prompt + tools), which
-  subagents share.
+- **Miss routing.** The first request of a new session has no pin yet and follows the router's
+  base strategy; a strategy that does not spread a concurrent burst sends every subagent's first
+  request to the same deployment, where each then pins.
+- **Prompt-prefix pins.** With `prompt_caching_deployment_check` enabled, requests sharing a
+  prompt prefix (same agent type = same system prompt) pin to one deployment by design.
+- **API-key affinity.** `deployment_affinity` keyed on the virtual key pins one key to one
+  deployment regardless of session ids.
 
-Both are proxy-side settings; ask your LiteLLM admins, or check `GET /router/settings` if you
-can reach it.
+These are router-side settings. The log file above is the evidence to bring to the LiteLLM
+admins: same `deployment=` for same-type subagent sessions while the parent sits elsewhere, with
+`x-litellm-model-id` naming the deployment each request used.
 
 ## Compatibility
 
 Server part only (no TUI/GUI parts). Built and type-checked against OpenCode 2.4.6 /
-`@opencode/plugin` 2.4.6. Uses the `session.model.request` and `session.http.response`
-hooks from the OpenCode V2 plugin API.
+`@opencode/plugin` 2.4.6; header facts verified against the OpenCode v2.4.6 source and LiteLLM's
+proxy chain-id extraction and `DeploymentAffinityCheck`. Uses the `session.model.request` and
+`session.http.response` hooks from the OpenCode V2 plugin API.
 
 ## License
 

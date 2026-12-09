@@ -43,23 +43,19 @@ export default Plugin.define({
     const config = parseOptions(ctx.options)
     const scope = config.providerID === undefined ? undefined : { providerID: config.providerID }
 
-    // LiteLLM's session-affinity pre-call check reads the session id from
-    // request headers in a fixed priority order, with the explicit
-    // `x-litellm-session-id` above every `x-<vendor>-session-id` header:
+    // LiteLLM's proxy extracts one session id per request — the "chain id" —
+    // from headers, in this priority order:
     //
-    //   x-litellm-trace-id -> x-litellm-session-id -> any x-<vendor>-session-id -> x-session-id
+    //   x-litellm-trace-id -> x-litellm-session-id -> any x-<vendor>-session-id -> bare x-session-id
     //
-    // OpenCode marks every request of a session tree — subagents are child
-    // sessions — with the *parent's* affinity key: a subagent request carries
-    // the parent session id in `x-opencode-parent-session-id`,
-    // `x-parent-session-id`, `X-Session-Id`, `x-session-affinity` and
-    // `x-opencode-session`, so a proxy that pins on any of those headers sends
-    // the whole tree, parent and all subagents, to a single deployment.
-    //
-    // Sending each session's own id as the explicit LiteLLM header makes the
-    // pin per-session instead: subagents spread across deployments while each
-    // conversation stays sticky to the replica that already holds its prompt
-    // cache.
+    // and, with the router's session-id deployment affinity enabled, pins that
+    // id to one deployment. OpenCode sends the session's own id in
+    // `x-opencode-session-id` (a vendor header, first in its header set, so it
+    // normally already wins the vendor scan), the tree's shared affinity key in
+    // `X-Session-Id` / `x-session-affinity` / `x-opencode-session`, and the
+    // parent's id in `x-opencode-parent-session-id` / `x-parent-session-id`.
+    // Sending the explicit `x-litellm-session-id` makes the per-session key
+    // independent of which of those headers the extraction picks first.
     await ctx.session.hook(
       "model.request",
       (event) => {
